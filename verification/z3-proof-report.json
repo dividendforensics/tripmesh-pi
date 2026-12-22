@@ -1,0 +1,28 @@
+{
+  "verifier": "z3-solver",
+  "project": "TripMesh Pi",
+  "invariants_proved": 4,
+  "proofs": [
+    {
+      "name": "itinerary_cost_within_consent_cap",
+      "result": "UNSAT (PROVED)",
+      "counterexamples": 0
+    },
+    {
+      "name": "itinerary_time_within_max_minutes",
+      "result": "UNSAT (PROVED)",
+      "counterexamples": 0
+    },
+    {
+      "name": "overcap_merchant_charge_detected",
+      "result": "UNSAT (PROVED)",
+      "counterexamples": 0
+    },
+    {
+      "name": "zero_sly_data_bytes_in_public_card",
+      "result": "UNSAT (PROVED)",
+      "counterexamples": 0
+    }
+  ],
+  "status": "PROVED"
+}
