@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Compass,
@@ -40,6 +40,22 @@ export default function App() {
   const [user, setUser] = useState<PiUser | null>(null);
   const [muted, setMuted] = useState(isAudioMuted());
   const [notice, setNotice] = useState<{ kind: "ok" | "err" | "warn"; text: string } | null>(null);
+  const paymentBusy = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const cancel = useRef<AbortController | null>(null);
+  const startPayment = () => {
+    paymentBusy.current = true;
+    setNotice(null);
+    setPayStep(null);
+    setBusy(true);
+    cancel.current = new AbortController();
+    return cancel.current.signal;
+  };
+  const endPayment = () => {
+    paymentBusy.current = false;
+    setBusy(false);
+    cancel.current = null;
+  };
   const [payStep, setPayStep] = useState<{ step: string; detail: string } | null>(null);
 
   const [budgetPi, setBudgetPi] = useState(18);
@@ -68,17 +84,24 @@ export default function App() {
   );
 
   useEffect(() => {
+    let current = true;
+    setConsentCard(null);
+    setVerifyMsg(null);
     issueConsentCard({
       cardId: "tmc-seoul-2027",
       travelerHandle: user?.username || "@seoul_traveler",
       merchantHandle: "@harbor_stay",
-      approvedCapMicroPi: Math.max(plan.totalCostMicroPi, piToMicroPi(budgetPi)),
+      approvedCapMicroPi: piToMicroPi(budgetPi),
       selectedStopIds: plan.stops.map((s) => s.id),
       slyData
     }).then((card) => {
+      if (!current) return;
       setConsentCard(card);
       setVerifyMsg(null);
+    }).catch(() => {
+      if (current) setNotice({kind:"err",text:"Unable to build the local simulation card."});
     });
+    return () => { current = false; };
   }, [plan, budgetPi, slyData, user]);
 
   const toggleMute = () => {
@@ -88,36 +111,56 @@ export default function App() {
   };
 
   const handleSignIn = async () => {
-    const signed = await authenticateWithPi(true);
-    setUser(signed);
-    playPaymentApproved();
-    setNotice({ kind: "ok", text: `Signed in as ${signed.username} (${signed.mode === "LIVE_PI_BROWSER" ? "Live Pi Browser" : "Simulated Testnet Preview"}).` });
+    try {
+      const signed = await authenticateWithPi(true);
+      setUser(signed);
+      setNotice({ kind: "ok", text: "Local demo profile ready. No Pi account connected." });
+    } catch (err) {
+      setPayStep(null);
+      setNotice({kind:"err",text:err instanceof Error ? err.message : "Demo profile unavailable."});
+    }
   };
 
   const handlePayPlan = async () => {
-    if (!consentCard || plan.totalCostMicroPi <= 0) return;
-    const check = evaluateMerchantCharge(consentCard, spentMicroPi, plan.totalCostMicroPi);
-    if (!check.allowed) {
-      playDisputeAlert();
-      setNotice({ kind: "err", text: check.reason });
-      return;
+    if (paymentBusy.current) return;
+    const signal = startPayment();
+    try {
+      if (!consentCard || plan.totalCostMicroPi <= 0 ||
+          consentCard.approvedCapMicroPi !== slyData.maxBudgetMicroPi ||
+          consentCard.selectedStopIds.join(",") !== plan.stops.map(s=>s.id).join(",") ||
+          !(await verifySlyCommitment(slyData,consentCard)).valid) {
+        setNotice({kind:"err",text:"A current, valid plan and consent card are required."});
+        return;
+      }
+      const check = evaluateMerchantCharge(consentCard, spentMicroPi, plan.totalCostMicroPi);
+      if (!check.allowed) {
+        playDisputeAlert();
+        setNotice({ kind: "err", text: check.reason });
+        return;
+      }
+      if (!user) {
+        const signed = await authenticateWithPi(true);
+        setUser(signed);
+      }
+      const res = await executePiPayment(
+        {
+          amountPi: plan.totalCostMicroPi / 1_000_000,
+          expectedMicroPi: plan.totalCostMicroPi,
+          memo: `TripMesh Pi: ${plan.stops.length} curated stops`,
+          metadata: { cardId: consentCard.cardId, slyCommitmentHash: consentCard.slyCommitmentHash },
+          signal, sandbox: true
+        },
+        { onStep: (step, detail) => setPayStep({ step, detail }) }
+      );
+      setSpentMicroPi((prev) => prev + plan.totalCostMicroPi);
+      playPaymentApproved();
+      setNotice({ kind: "ok", text: `Simulated ${formatPi(plan.totalCostMicroPi)} π within Consent Card cap (${res.txid.slice(0, 14)}…).` });
+    } catch (err) {
+      setPayStep(null);
+      setNotice({kind:"err",text:err instanceof Error ? err.message : "Payment failed."});
+    } finally {
+      endPayment();
     }
-    if (!user) {
-      const signed = await authenticateWithPi(true);
-      setUser(signed);
-    }
-    const res = await executePiPayment(
-      {
-        amountPi: plan.totalCostMicroPi / 1_000_000,
-        memo: `TripMesh Pi: ${plan.stops.length} curated stops`,
-        metadata: { cardId: consentCard.cardId, slyCommitmentHash: consentCard.slyCommitmentHash },
-        sandbox: true
-      },
-      { onStep: (step, detail) => setPayStep({ step, detail }) }
-    );
-    setSpentMicroPi((prev) => prev + plan.totalCostMicroPi);
-    playPaymentApproved();
-    setNotice({ kind: "ok", text: `Settled ${formatPi(plan.totalCostMicroPi)} π within Consent Card cap (${res.txid.slice(0, 14)}…).` });
   };
 
   const handleOverCapAttack = () => {
@@ -138,8 +181,8 @@ export default function App() {
   };
 
   const handleRecover = () => {
-    playReceiptVerified();
-    setNotice({ kind: "ok", text: "onIncompletePaymentFound handler verified: duplicate paymentIds are idempotently ignored." });
+    setPayStep(null);
+    setNotice({kind:"err",text:"Incomplete simulation. No transaction recorded."});
   };
 
   return (
@@ -154,13 +197,13 @@ export default function App() {
         </div>
         <div className="topbar-actions">
           <span className={`mode-pill ${isLivePiBrowser ? "live" : "sim"}`}>
-            <Sparkles size={12} /> {isLivePiBrowser ? "LIVE PI BROWSER" : "SIMULATED TESTNET PREVIEW"}
+            <Sparkles size={12} /> {isLivePiBrowser ? "PI BROWSER · PAYMENTS OFF" : "SIMULATION · NO REAL PI"}
           </span>
           <button className="btn btn-sm" onClick={toggleMute} aria-label="Toggle audio">
             {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
           </button>
-          <button className="btn btn-primary btn-sm" onClick={handleSignIn}>
-            <Wallet size={15} /> {user ? user.username : "Sign in with Pi"}
+          <button className="btn btn-primary btn-sm" onClick={handleSignIn} disabled={busy}>
+            <Wallet size={15} /> {user ? user.username : "Use demo profile"}
           </button>
         </div>
       </header>
@@ -171,12 +214,12 @@ export default function App() {
           <h1>Curate Your Trip. Keep <span>Private Data</span> Off-Chain.</h1>
           <p>
             Branch-and-bound optimal Seoul day-trip planning under hard Pi budget and time caps,
-            protected by Consent Cards and SHA-256 privacy commitments on Pi SDK v2.
+            with local Consent Cards and per-card HMAC checks in an offline simulation.
           </p>
           <div className="hero-stats">
             <div className="stat-chip">Stops Selected: <strong>{plan.stops.length}</strong></div>
             <div className="stat-chip">Optimal Joy: <strong>{plan.totalJoy} pts</strong></div>
-            <div className="stat-chip">Z3 Proofs: <strong>4 / 4 PROVED</strong></div>
+            <div className="stat-chip">Z3 Proofs: <strong>MODEL ONLY</strong></div>
           </div>
         </div>
       </section>
@@ -194,8 +237,11 @@ export default function App() {
           <span>{notice.text}</span>
         </div>
       )}
+      {busy && cancel.current && (
+        <button className="btn btn-danger" onClick={() => cancel.current?.abort()}>Cancel simulation</button>
+      )}
       {payStep && (
-        <div className="stepper"><strong style={{ color: "var(--cream)" }}>Pi Payment · {payStep.step}:</strong> <span className="mono">{payStep.detail}</span></div>
+        <div className="stepper"><strong style={{ color: "var(--cream)" }}>Simulation · {payStep.step}:</strong> <span className="mono">{payStep.detail}</span></div>
       )}
 
       {tab === "plan" && (
@@ -228,15 +274,15 @@ export default function App() {
             <h2 style={{ marginBottom: 12 }}>Constraints & Private Notes</h2>
             <div className="field">
               <label>Max Pi Budget: {budgetPi.toFixed(1)} π</label>
-              <input type="range" min="5" max="40" step="0.5" value={budgetPi} onChange={(e) => setBudgetPi(Number(e.target.value))} />
+              <input disabled={busy} type="range" min="5" max="40" step="0.5" value={budgetPi} onChange={(e) => setBudgetPi(Number(e.target.value))} />
             </div>
             <div className="field">
               <label>Max Trip Time: {maxMinutes} minutes</label>
-              <input type="range" min="60" max="420" step="15" value={maxMinutes} onChange={(e) => setMaxMinutes(Number(e.target.value))} />
+              <input disabled={busy} type="range" min="60" max="420" step="15" value={maxMinutes} onChange={(e) => setMaxMinutes(Number(e.target.value))} />
             </div>
             <div className="field">
               <label>Accessibility / Filter Tag</label>
-              <select value={requiredTag} onChange={(e) => setRequiredTag(e.target.value)}>
+              <select disabled={busy} value={requiredTag} onChange={(e) => setRequiredTag(e.target.value)}>
                 <option value="">All stops</option>
                 <option value="step-free">Step-free accessible</option>
                 <option value="indoor">Indoor only</option>
@@ -245,11 +291,11 @@ export default function App() {
             </div>
             <div className="field">
               <label>Private Off-Chain Dietary Note (Never Sent to Merchants)</label>
-              <input value={dietaryNote} onChange={(e) => setDietaryNote(e.target.value)} />
+              <input disabled={busy} value={dietaryNote} onChange={(e) => setDietaryNote(e.target.value)} />
             </div>
             <div className="field">
               <label>Private Mobility Note</label>
-              <input value={mobilityNote} onChange={(e) => setMobilityNote(e.target.value)} />
+              <input disabled={busy} value={mobilityNote} onChange={(e) => setMobilityNote(e.target.value)} />
             </div>
           </div>
         </div>
@@ -261,7 +307,7 @@ export default function App() {
             <div className="card-header">
               <div>
                 <h2>Consent-Gated Pi Checkout</h2>
-                <div className="muted">Merchants can never charge more than your signed Consent Card cap.</div>
+                <div className="muted">The simulator checks each amount against the remaining local cap.</div>
               </div>
               <span className="badge cream">Cap {consentCard ? formatPi(consentCard.approvedCapMicroPi) : "0.00"} π</span>
             </div>
@@ -271,8 +317,8 @@ export default function App() {
               <div className="stat-chip">Remaining Cap: <strong>{consentCard ? formatPi(Math.max(0, consentCard.approvedCapMicroPi - spentMicroPi)) : "0.00"} π</strong></div>
             </div>
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-              <button className="btn btn-primary" onClick={handlePayPlan}><Wallet size={15} /> Pay Optimized Trip ({formatPi(plan.totalCostMicroPi)} π)</button>
-              <button className="btn btn-danger" onClick={handleOverCapAttack}><ShieldAlert size={15} /> Simulate Over-Cap Attack (+15 π)</button>
+              <button className="btn btn-primary" onClick={handlePayPlan} disabled={busy || isLivePiBrowser || !consentCard || plan.totalCostMicroPi <= 0}><Wallet size={15} /> Simulate trip payment ({formatPi(plan.totalCostMicroPi)} π)</button>
+              <button className="btn btn-danger" onClick={handleOverCapAttack} disabled={busy}><ShieldAlert size={15} /> Simulate Over-Cap Attack (+15 π)</button>
             </div>
           </div>
           <div className="card">
@@ -287,15 +333,15 @@ export default function App() {
       {tab === "privacy" && (
         <div className="grid-2">
           <div className="card accent-edge">
-            <h2 style={{ marginBottom: 8 }}>SHA-256 <code>sly_data</code> Commitment</h2>
+            <h2 style={{ marginBottom: 8 }}>Local HMAC-SHA-256 <code>sly_data</code> check</h2>
             <div className="muted" style={{ marginBottom: 12 }}>
-              Your dietary allergies and mobility notes never appear in the public Consent Card — only this cryptographic commitment digest is attached to Pi Payments.
+              Your dietary allergies and mobility notes never appear in the public Consent Card — this checksum stays in the local preview. It cannot authorize a payment.
             </div>
             <div className="hash-box" style={{ marginBottom: 14 }}>{consentCard?.slyCommitmentHash}</div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
               <button className="btn btn-mint" onClick={() => handleVerifyPrivacy(false)}><ShieldCheck size={15} /> Verify Commitment</button>
               <button className="btn btn-danger" onClick={() => handleVerifyPrivacy(true)}><ShieldAlert size={15} /> Tamper Private Note</button>
-              <button className="btn" onClick={handleRecover}><RefreshCw size={15} /> Test Recovery Callback</button>
+              <button className="btn" onClick={handleRecover} disabled={busy}><RefreshCw size={15} /> Check incomplete event</button>
             </div>
             {verifyMsg && (
               <div className={`banner ${verifyMsg.valid ? "ok" : "err"}`}>
@@ -315,10 +361,10 @@ export default function App() {
         <div className="card accent-edge">
           <div className="card-header">
             <div>
-              <h2>Formal Z3 Proofs & Pi SDK v2 Spec</h2>
-              <div className="muted">Verified with <strong>Z3 SMT</strong> (<code>UNSAT</code> = 0 counterexamples) and 200 randomized <code>fast-check</code> fuzz runs.</div>
+              <h2>Local scheduling and spending checks</h2>
+              <div className="muted">The Z3 scripts check a simplified model. Live payment safety remains untested.</div>
             </div>
-            <span className="badge mint">4 / 4 PROVED</span>
+            <span className="badge mint">MODEL ONLY</span>
           </div>
           <div className="proof-grid" style={{ marginBottom: 14 }}>
             {[
@@ -330,7 +376,7 @@ export default function App() {
               <div key={t} className="row-card" style={{ alignItems: "flex-start", flexDirection: "column" }}>
                 <div style={{ display: "flex", width: "100%", justifyContent: "space-between", alignItems: "center" }}>
                   <strong>{t}</strong>
-                  <span className="badge mint">UNSAT</span>
+                  <span className="badge mint">MODEL</span>
                 </div>
                 <div className="muted">{d}</div>
               </div>
@@ -339,15 +385,15 @@ export default function App() {
           <div className="row-card" style={{ flexWrap: "nowrap" }}>
             <div>
               <strong>Honest Reused Concept vs. New Build</strong>
-              <div className="muted">Adapts the <code>sly_data</code> & Consent Card concept from our original TripMesh project. Entire Pi SDK v2 codebase, DP optimizer, server bridge, and artwork are 100% new for Pi Next.</div>
+              <div className="muted">Adapts the <code>sly_data</code> & Consent Card concept from our original TripMesh project. The current candidate uses a local checkout simulation.</div>
             </div>
-            <span className="badge terra">VERIFIED</span>
+            <span className="badge terra">LOCAL</span>
           </div>
         </div>
       )}
 
       <footer className="footer">
-        <strong>TripMesh Pi</strong> · App #2 of 3 for <strong>Pi Next Hackathon</strong> (MIT Open Source) · Zero Secrets
+        <strong>TripMesh Pi</strong> · App #2 of 3 for <strong>Pi Next Hackathon</strong> (MIT Open Source)
       </footer>
     </div>
   );

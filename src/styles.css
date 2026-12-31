@@ -90,3 +90,13 @@ input, select, textarea { background: #101916; border: 1px solid var(--border-su
 .stepper { margin-bottom: 14px; padding: 11px 14px; border-radius: 12px; border: 1px solid var(--border); background: rgba(224, 122, 82, 0.08); font-size: 0.84rem; }
 .footer { margin-top: 28px; text-align: center; color: var(--muted); font-size: 0.78rem; }
 @media (max-width: 820px) { .grid-2, .proof-grid { grid-template-columns: 1fr; } .tabs { grid-template-columns: repeat(2, 1fr); } }
+
+/* Keep the full consent payload readable without resizing the mobile viewport. */
+.grid-2 > *, .proof-grid > * { min-width: 0; }
+.hash-box { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 820px) {
+  .grid-2, .proof-grid { grid-template-columns: minmax(0, 1fr); }
+  .card, .card-header, .row-card, .btn { overflow-wrap: anywhere; }
+  .card-header, .row-card { flex-wrap: wrap; }
+  .card input, .card select, .card textarea, .btn { max-width: 100%; }
+}

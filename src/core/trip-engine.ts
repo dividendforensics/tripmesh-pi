@@ -1,6 +1,6 @@
 /**
  * TripMesh Pi Core Engine — Exact DP Itinerary Optimizer, Off-Chain `sly_data`
- * SHA-256 Commitments, and Consent-Gated Over-Cap Payment Guard.
+ * local HMAC commitments, and a simulated spending limit.
  *
  * 1 Pi = 1,000,000 micro-Pi (exact integer arithmetic, zero float drift).
  */
@@ -25,7 +25,7 @@ export interface PrivateSlyData {
 }
 
 export interface PublicConsentCard {
-  schema: "tripmesh-pi-consent-v1";
+  schema: "tripmesh-pi-consent-v2";
   cardId: string;
   travelerHandle: string;
   merchantHandle: string;
@@ -53,20 +53,8 @@ export const SEOUL_CATALOG: TripStop[] = [
   { id: "gwangjang", name: "Artisan Market Food Flight", district: "Euljiro", costMicroPi: 3_800_000, minutes: 45, joyScore: 32, tags: ["local", "indoor"] }
 ];
 
-export function piToMicroPi(pi: number | string): number {
-  const n = Number(pi);
-  if (!Number.isFinite(n) || n < 0) return 0;
-  return Math.round(n * MICRO_PI);
-}
-
-export function formatPi(microPi: number, decimals = 2): string {
-  const safe = Number.isFinite(microPi) ? Math.trunc(microPi) : 0;
-  const sign = safe < 0 ? "-" : "";
-  const abs = Math.abs(safe);
-  const whole = Math.floor(abs / MICRO_PI);
-  const frac = Math.floor(abs % MICRO_PI).toString().padStart(6, "0");
-  return decimals >= 6 ? `${sign}${whole}.${frac}` : `${sign}${whole}.${frac.slice(0, decimals).padEnd(decimals, "0")}`;
-}
+import { piToMicroPi, formatPi } from "./amount.ts";
+export { piToMicroPi, formatPi };
 
 /**
  * Exact Branch-and-Bound / DP optimizer maximizing total joyScore under BOTH
@@ -84,8 +72,9 @@ export function optimizeItinerary(
 
   const eligible = catalog.filter(
     (s) =>
-      s.costMicroPi >= 0 &&
-      s.minutes >= 0 &&
+      Number.isSafeInteger(s.costMicroPi) && s.costMicroPi >= 0 &&
+      Number.isSafeInteger(s.minutes) && s.minutes >= 0 &&
+      Number.isFinite(s.joyScore) &&
       s.costMicroPi <= capCost &&
       s.minutes <= capTime &&
       (!requiredTag || s.tags.includes(requiredTag))
@@ -100,7 +89,7 @@ export function optimizeItinerary(
   // Suffix upper bound for instant exact optimality even on larger catalogs
   const n = eligible.length;
   const suffixJoy = new Array<number>(n + 1).fill(0);
-  for (let i = n - 1; i >= 0; i -= 1) suffixJoy[i] = suffixJoy[i + 1] + eligible[i].joyScore;
+  for (let i = n - 1; i >= 0; i -= 1) suffixJoy[i] = suffixJoy[i + 1] + Math.max(0,eligible[i].joyScore);
 
   function dfs(idx: number, cost: number, mins: number, joy: number) {
     if (joy + suffixJoy[idx] < bestJoy) return;
@@ -148,10 +137,20 @@ export async function sha256Hex(input: string): Promise<string> {
     .join("");
 }
 
-/**
- * Builds the public Consent Card sent to merchants — raw `sly_data` NEVER leaves
- * the traveler's device; only its SHA-256 commitment hash is included.
- */
+// Keys live only as long as the corresponding local preview. Exported JSON
+// is display data and can never authorize a charge, even after a reload.
+const issued = new WeakMap<PublicConsentCard, CryptoKey>();
+type Terms = Omit<PublicConsentCard, "slyCommitmentHash">;
+function encodeTerms(t: Terms, s: PrivateSlyData) {
+  const data = [t.schema, t.cardId, t.travelerHandle, t.merchantHandle,
+    t.approvedCapMicroPi, t.selectedStopIds, t.issuedAt, canonicalSlyPayload(s)];
+  return new TextEncoder().encode(JSON.stringify(data));
+}
+async function commitment(key: CryptoKey, bytes: Uint8Array<ArrayBuffer>) {
+  const mac = await globalThis.crypto.subtle.sign("HMAC", key, bytes);
+  return Array.from(new Uint8Array(mac), b => b.toString(16).padStart(2,"0")).join("");
+}
+
 export async function issueConsentCard(params: {
   cardId?: string;
   travelerHandle: string;
@@ -160,32 +159,48 @@ export async function issueConsentCard(params: {
   selectedStopIds: string[];
   slyData: PrivateSlyData;
 }): Promise<PublicConsentCard> {
-  const hash = await sha256Hex(canonicalSlyPayload(params.slyData));
-  return {
-    schema: "tripmesh-pi-consent-v1",
-    cardId: params.cardId || `tmc-${Date.now().toString(36)}`,
+  if (!Number.isSafeInteger(params.approvedCapMicroPi) || params.approvedCapMicroPi < 0 ||
+      !Number.isSafeInteger(params.slyData.maxBudgetMicroPi) || params.slyData.maxBudgetMicroPi < 0 ||
+      params.approvedCapMicroPi > params.slyData.maxBudgetMicroPi) {
+    throw new Error("Consent cap must be a non-negative integer within the private budget.");
+  }
+  const terms: Terms = {
+    schema: "tripmesh-pi-consent-v2",
+    cardId: params.cardId || globalThis.crypto.randomUUID(),
     travelerHandle: params.travelerHandle.trim() || "@seoul_traveler",
     merchantHandle: params.merchantHandle.trim() || "@tripmesh_partner",
-    approvedCapMicroPi: Math.max(0, Math.trunc(params.approvedCapMicroPi)),
+    approvedCapMicroPi: params.approvedCapMicroPi,
     selectedStopIds: [...params.selectedStopIds],
-    slyCommitmentHash: hash,
     issuedAt: new Date().toISOString()
   };
+  if (![terms.cardId, ...terms.selectedStopIds].every(id => typeof id === "string" && id.trim()) ||
+      new Set(terms.selectedStopIds).size !== terms.selectedStopIds.length)
+    throw new Error("Expected a card ID and distinct stop identifiers.");
+  Object.freeze(terms.selectedStopIds);
+  const bytes = encodeTerms(terms,params.slyData);
+  const key = await globalThis.crypto.subtle.generateKey(
+    {name:"HMAC",hash:"SHA-256",length:256},false,["sign"]);
+  const card = Object.freeze({...terms, slyCommitmentHash: await commitment(key,bytes)});
+  issued.set(card,key);
+  return card;
 }
 
 export async function verifySlyCommitment(
   sly: PrivateSlyData,
   card: PublicConsentCard
 ): Promise<{ valid: boolean; computedHash: string; expectedHash: string; reason: string }> {
-  const computedHash = await sha256Hex(canonicalSlyPayload(sly));
-  const valid = computedHash.toLowerCase() === card.slyCommitmentHash.toLowerCase();
+  const key = issued.get(card);
+  const inputValid = Number.isSafeInteger(sly?.maxBudgetMicroPi) &&
+    [sly?.dietaryNote,sly?.mobilityNote,sly?.seatPreference].every(v=>typeof v==="string");
+  const valid = !!key && inputValid && sly.maxBudgetMicroPi >= card.approvedCapMicroPi &&
+    await commitment(key,encodeTerms(card,sly)) === card.slyCommitmentHash;
   return {
     valid,
-    computedHash,
-    expectedHash: card.slyCommitmentHash,
+    computedHash: valid ? card.slyCommitmentHash : "",
+    expectedHash: key ? card.slyCommitmentHash : "",
     reason: valid
-      ? "Private off-chain sly_data matches Consent Card SHA-256 commitment."
-      : "COMMITMENT MISMATCH: Private preferences were altered after Consent Card signing!"
+      ? "The local preview matches the terms and private preferences."
+      : "Invalid or expired local preview. Create a new card."
   };
 }
 
@@ -195,12 +210,20 @@ export function evaluateMerchantCharge(
   alreadySpentMicroPi: number,
   chargeMicroPi: number
 ): ChargeCheckResult {
-  const spent = Math.max(0, Math.trunc(alreadySpentMicroPi));
-  const charge = Math.trunc(chargeMicroPi);
-  const remaining = Math.max(0, card.approvedCapMicroPi - spent);
-  if (!Number.isFinite(charge) || charge <= 0) {
-    return { allowed: false, reason: "INVALID_AMOUNT: Charge must be positive.", chargeMicroPi: charge, remainingCapMicroPi: remaining };
+  const spent = alreadySpentMicroPi;
+  const charge = chargeMicroPi;
+  const cap = card?.approvedCapMicroPi;
+  if (![cap, spent, charge].every(Number.isFinite) ||
+      !Number.isSafeInteger(spent) || spent < 0 ||
+      !Number.isSafeInteger(cap) || cap < 0 ||
+      !Number.isSafeInteger(charge) || charge <= 0) {
+    return { allowed: false, reason: "INVALID_AMOUNT: Safe integer cap, spend and positive charge required.", chargeMicroPi: charge, remainingCapMicroPi: 0 };
   }
+  if (!issued.has(card)) {
+    return { allowed:false, reason:"UNVERIFIED_CARD: A current local preview is required.",
+      chargeMicroPi:charge, remainingCapMicroPi:0 };
+  }
+  const remaining = Math.max(0, cap - spent);
   if (charge > remaining) {
     return {
       allowed: false,
